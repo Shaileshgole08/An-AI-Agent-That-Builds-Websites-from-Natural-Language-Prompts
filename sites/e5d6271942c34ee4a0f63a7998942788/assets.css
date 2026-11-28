@@ -1,0 +1,14 @@
+:root {
+  --color-primary: #1a56db;
+  --color-bg: #ffffff;
+  --color-text: #111827;
+  --font-heading: 'Inter', sans-serif;
+  --font-body: 'Inter', sans-serif;
+}
+body { font-family: var(--font-body); background: var(--color-bg); color: var(--color-text); margin: 0; }
+nav { background: var(--color-primary); padding: 1rem; }
+nav a { color: #fff; margin-right: 1rem; text-decoration: none; }
+h1,h2,h3 { font-family: var(--font-heading); }
+section { padding: 2rem; }
+footer { background: #111; color: #fff; padding: 1rem; text-align: center; }
+@media (max-width: 768px) { nav { flex-direction: column; } }

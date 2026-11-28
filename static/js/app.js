@@ -1,140 +1,617 @@
 /* ===================================================================
-   WebCraft AI — Frontend v2
-   =================================================================== */
+   WebCraft AI — Frontend v3 (Agent edition)
+   ===================================================================
+   Flow:
+     1. User types prompt → POST /api/projects → {projectId, runId}
+     2. Subscribe to GET /api/runs/{runId}/events (SSE)
+     3. Each event updates Chat / Trace panels in real time
+     4. On 'question' event → show questions form → POST /answer
+     5. On 'done' event → unlock Preview / Code tabs, load pages
+     6. Refine → POST /api/projects/{id}/refine → new run + SSE
+     7. Approve → POST /approve; Deploy → POST /deploy
+=================================================================== */
 
 'use strict';
 
 // ── State ─────────────────────────────────────────────────────────────────
 const state = {
-  phase: 'idle',       // idle | clarifying | generating | done
-  originalPrompt: '',
-  questions: [],
-  generatedHTML: '',
-  deviceMode: 'desktop',
+  phase:      'idle',    // idle | running | waiting | done | failed
+  projectId:  null,
+  runId:      null,
+  pages:      [],        // [{slug, title, url}]
+  currentSlug: null,
+  deviceMode:  'desktop',
+  approved:    false,
+  evtSource:   null,     // EventSource instance
 };
 
 // ── DOM helpers ───────────────────────────────────────────────────────────
-const $ = id => document.getElementById(id);
+const $  = id => document.getElementById(id);
+const esc = s  => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
 const els = {
   chatWindow:     $('chatWindow'),
   questionsPanel: $('questionsPanel'),
   questionsList:  $('questionsList'),
-  questionsForm:  $('questionsForm'),
+  qHeading:       $('qHeading'),
   inputArea:      $('inputArea'),
   promptInput:    $('promptInput'),
   sendBtn:        $('sendBtn'),
-  loadingOverlay: $('loadingOverlay'),
-  loadingText:    $('loadingText'),
-  loadingSub:     $('loadingSub'),
-  loadingBar:     $('loadingBar'),
+  charCounter:    $('charCounter'),
+  traceWindow:    $('traceWindow'),
+  traceSubtitle:  $('traceSubtitle'),
+  pageTabs:       $('pageTabs'),
   previewFrame:   $('previewFrame'),
   iframeWrapper:  $('iframeWrapper'),
+  browserUrl:     $('browserUrl'),
+  versionSelect:  $('versionSelect'),
   codeContent:    $('codeContent'),
   codeStats:      $('codeStats'),
-  previewLabel:   $('previewLabel'),
+  refineInput:    $('refineInput'),
+  btnApprove:     $('btnApprove'),
   toast:          $('toast'),
-  charCounter:    $('charCounter'),
-  qCounter:       $('qCounter'),
-  statusPill:     $('statusPill'),
-  statusDot:      $('statusPill').querySelector('.status-dot'),
-  statusText:     $('statusText'),
+  stateDot:       $('stateDot'),
+  stateLabel:     $('stateLabel'),
+  traceBadge:     $('traceBadge'),
   previewBadge:   $('previewBadge'),
-  step1:          $('step1'),
-  step2:          $('step2'),
-  step3:          $('step3'),
 };
 
+// ── Sidebar toggle ─────────────────────────────────────────────────────────
+$('sidebarToggle').addEventListener('click', () =>
+  $('sidebar').classList.toggle('collapsed'));
 
-// ── Sidebar toggle ────────────────────────────────────────────────────────
-$('sidebarToggle').addEventListener('click', () => {
-  $('sidebar').classList.toggle('collapsed');
-});
-
-
-// ── Textarea auto-resize + char counter ───────────────────────────────────
+// ── Textarea auto-resize + counter ────────────────────────────────────────
 els.promptInput.addEventListener('input', () => {
   els.promptInput.style.height = 'auto';
   els.promptInput.style.height = Math.min(els.promptInput.scrollHeight, 150) + 'px';
-
-  const len = els.promptInput.value.length;
-  els.charCounter.textContent = `${len} / 2000`;
-  els.charCounter.classList.toggle('warn',  len > 1600);
-  els.charCounter.classList.toggle('limit', len > 1900);
+  const n = els.promptInput.value.length;
+  els.charCounter.textContent = `${n} / 2000`;
+  els.charCounter.classList.toggle('warn',  n > 1600);
+  els.charCounter.classList.toggle('limit', n > 1900);
 });
-
 els.promptInput.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) {
-    e.preventDefault();
-    handleSend();
-  }
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); }
+});
+els.refineInput.addEventListener('keydown', e => {
+  if (e.key === 'Enter') submitRefinement();
 });
 
-
-// ── Panel switching ───────────────────────────────────────────────────────
+// ── Panel switching ────────────────────────────────────────────────────────
 function showPanel(name) {
-  ['chat', 'preview', 'code'].forEach(p => {
-    const panelId = 'panel' + p.charAt(0).toUpperCase() + p.slice(1);
-    const btnId   = 'btn'   + p.charAt(0).toUpperCase() + p.slice(1);
-    $(panelId).classList.toggle('hidden', p !== name);
-    $(btnId).classList.toggle('active',  p === name);
+  ['chat','trace','preview','code'].forEach(p => {
+    const pan = $('panel' + p.charAt(0).toUpperCase() + p.slice(1));
+    const btn = $('btn'   + p.charAt(0).toUpperCase() + p.slice(1));
+    if (pan) pan.classList.toggle('hidden', p !== name);
+    if (btn) btn.classList.toggle('active',  p === name);
   });
-
-  // Hide the "New" badge when switching to preview
-  if (name === 'preview') {
-    els.previewBadge.classList.add('hidden');
-  }
+  if (name === 'preview') els.previewBadge.classList.add('hidden');
+  if (name === 'trace')   els.traceBadge.classList.add('hidden');
 }
 
-
-// ── Device toggle ─────────────────────────────────────────────────────────
-function setDevice(mode) {
-  state.deviceMode = mode;
-  els.iframeWrapper.className = 'iframe-wrapper ' + mode;
-
-  document.querySelectorAll('.device-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.device === mode);
-  });
-
-  // Resize iframe in desktop mode
-  if (mode === 'desktop') {
-    els.previewFrame.style.width  = '100%';
-    els.previewFrame.style.height = '100%';
-  }
-}
-
-
-// ── Fill prompt from chip ─────────────────────────────────────────────────
+// ── Fill prompt from chip ──────────────────────────────────────────────────
 function fillPrompt(text) {
   els.promptInput.value = text;
   els.promptInput.focus();
   els.promptInput.style.height = 'auto';
   els.promptInput.style.height = Math.min(els.promptInput.scrollHeight, 150) + 'px';
-  const len = text.length;
-  els.charCounter.textContent = `${len} / 2000`;
+  els.charCounter.textContent = `${text.length} / 2000`;
 }
 
-
-// ── Status pill ───────────────────────────────────────────────────────────
-function setStatus(mode, text) {
-  els.statusDot.className = `status-dot ${mode}`;
-  els.statusText.textContent = text;
+// ── State pill ────────────────────────────────────────────────────────────
+function setAgentState(mode, label) {
+  els.stateDot.className  = `state-dot ${mode}`;
+  els.stateLabel.textContent = label;
 }
 
+// ── Main send ─────────────────────────────────────────────────────────────
+async function handleSend() {
+  const text = els.promptInput.value.trim();
+  if (!text || state.phase !== 'idle') return;
 
-// ── Step tracker ──────────────────────────────────────────────────────────
-function setStep(n) {
-  [els.step1, els.step2, els.step3].forEach((el, i) => {
-    el.classList.remove('active', 'done');
-    if (i + 1 < n)  el.classList.add('done');
-    if (i + 1 === n) el.classList.add('active');
+  els.promptInput.value = '';
+  els.promptInput.style.height = 'auto';
+  els.charCounter.textContent = '0 / 2000';
+  els.sendBtn.disabled = true;
+  els.inputArea.style.display = 'none';
+
+  addChatMsg('user', text);
+  addChatMsg('assistant', '⚡ Starting the agent… watch the <b>Trace</b> panel for live updates.');
+
+  state.phase = 'running';
+  setAgentState('running', 'Starting…');
+
+  try {
+    const res  = await fetch('/api/projects', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ prompt: text }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Server error');
+
+    state.projectId = data.projectId;
+    state.runId     = data.runId;
+
+    subscribeSSE(data.runId);
+  } catch (err) {
+    _resetToIdle();
+    addChatMsg('assistant', `❌ ${esc(err.message)}`);
+    showToast(err.message, 'error');
+  }
+}
+
+// ── SSE subscription ──────────────────────────────────────────────────────
+function subscribeSSE(runId) {
+  if (state.evtSource) state.evtSource.close();
+
+  const es = new EventSource(`/api/runs/${runId}/events`);
+  state.evtSource = es;
+
+  es.addEventListener('message', e => {
+    try {
+      const payload = JSON.parse(e.data);
+      handleSSEEvent(payload);
+    } catch (_) {}
+  });
+
+  es.addEventListener('close', () => es.close());
+
+  es.onerror = () => {
+    // SSE connection dropped after run ends — that's normal
+    es.close();
+  };
+}
+
+// ── SSE event dispatcher ───────────────────────────────────────────────────
+function handleSSEEvent(payload) {
+  const { type, data } = payload;
+
+  // Always add to trace
+  addTraceItem(type, data);
+  // Flash trace badge when not on trace panel
+  if (!$('btnTrace').classList.contains('active')) {
+    els.traceBadge.classList.remove('hidden');
+  }
+
+  switch (type) {
+    case 'thought':
+      setAgentState('running', 'Thinking…');
+      break;
+
+    case 'tool_call':
+      setAgentState('running', data.tool || 'Working…');
+      if (data.tool === 'plan_site') {
+        addChatMsg('assistant', `📋 Planning your site…`);
+      } else if (data.tool === 'generate_page') {
+        addChatMsg('assistant', `✍️ Writing page: <b>${esc(data.args?.slug || '')}</b>`);
+      } else if (data.tool === 'validate_site') {
+        addChatMsg('assistant', `🔍 Running validator…`);
+      } else if (data.tool === 'edit_page') {
+        addChatMsg('assistant', `✏️ Editing page: <b>${esc(data.args?.slug || '')}</b>`);
+      }
+      break;
+
+    case 'question':
+      setAgentState('waiting', 'Waiting for you…');
+      state.phase = 'waiting';
+      renderQuestions(data.questions || []);
+      showPanel('chat');
+      addChatMsg('assistant', `❓ I have ${data.questions?.length || 1} quick question${(data.questions?.length||1)>1?'s':''} before I start building.`);
+      break;
+
+    case 'validation': {
+      const r = data.report || {};
+      const passed = r.passed;
+      const score  = r.score ?? 0;
+      if (passed) {
+        addChatMsg('assistant', `✅ Validation passed — score <b>${score}/100</b>. Saving version…`);
+      } else {
+        const n = (r.errors || []).length;
+        addChatMsg('assistant', `⚠️ Validator found <b>${n} error${n>1?'s':''}</b> — fixing automatically…`);
+      }
+      break;
+    }
+
+    case 'fix':
+      setAgentState('running', `Fix cycle ${data.fix_cycle}`);
+      addChatMsg('assistant', `🔧 Fix cycle ${data.fix_cycle} — correcting ${(data.errors||[]).length} error(s)…`);
+      break;
+
+    case 'version':
+      addChatMsg('assistant', `💾 Saved version ${data.version_num}.`);
+      refreshVersions();
+      break;
+
+    case 'plan':
+      addChatMsg('assistant', `📋 Site plan ready: <b>${(data.spec?.pages||[]).map(p=>p.title).join(', ')}</b>`);
+      break;
+
+    case 'state':
+      setAgentState('running', data.state || 'Running…');
+      break;
+
+    case 'done':
+      setAgentState('done', 'Done!');
+      state.phase = 'done';
+      _onDone(data);
+      break;
+
+    case 'error':
+      setAgentState('failed', 'Failed');
+      state.phase = 'failed';
+      addChatMsg('assistant', `❌ ${esc(data.message || 'Unknown error')}`);
+      _resetToIdle(false);
+      showToast(data.message || 'Agent error', 'error');
+      break;
+  }
+}
+
+// ── Render questions form ──────────────────────────────────────────────────
+function renderQuestions(questions) {
+  els.questionsList.innerHTML = '';
+  els.qHeading.textContent = `${questions.length} question${questions.length > 1 ? 's' : ''} from the agent`;
+
+  questions.forEach((q, i) => {
+    const div = document.createElement('div');
+    div.className = 'question-item';
+    div.innerHTML = `
+      <label for="aq${i}"><strong>Q${i+1}.</strong> ${esc(q)}</label>
+      <textarea id="aq${i}" rows="2" placeholder="Your answer…"></textarea>
+    `;
+    els.questionsList.appendChild(div);
+  });
+
+  els.questionsPanel.classList.remove('hidden');
+  els.questionsPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+// ── Submit answers ─────────────────────────────────────────────────────────
+async function submitAnswers() {
+  const textareas = els.questionsList.querySelectorAll('textarea');
+  const answers   = [...textareas].map(t => t.value.trim() || '(no answer)');
+
+  // Show answers in chat
+  const summary = answers.map((a, i) => `Q${i+1}: ${esc(a)}`).join('<br>');
+  addChatMsg('user', summary);
+
+  els.questionsPanel.classList.add('hidden');
+  els.questionsList.innerHTML = '';
+  state.phase = 'running';
+  setAgentState('running', 'Resuming…');
+
+  try {
+    await fetch(`/api/runs/${state.runId}/answer`, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ answers }),
+    });
+  } catch (err) {
+    showToast('Failed to send answers', 'error');
+  }
+}
+
+// ── Done handler ──────────────────────────────────────────────────────────
+function _onDone(data) {
+  const pages   = data.pages || [];
+  const summary = data.summary || 'Your website is ready!';
+  const isFallback = data.fallback || false;
+
+  state.pages = pages;
+
+  const msg = isFallback
+    ? `⚡ ${esc(summary)}`
+    : `🎉 ${esc(summary)} — <b>${pages.length} page${pages.length>1?'s':''}</b> built and validated.`;
+  addChatMsg('assistant', msg);
+
+  if (pages.length > 0) {
+    $('btnPreview').disabled = false;
+    $('btnCode').disabled    = false;
+    els.previewBadge.classList.remove('hidden');
+
+    renderPageTabs(pages);
+    loadPage(pages[0]);
+    refreshVersions();
+    showPanel('preview');
+    showToast(isFallback ? 'Fallback version shown.' : 'Site ready! 🎉', isFallback ? '' : 'success');
+  }
+
+  _resetToIdle(false);
+}
+
+// ── Page tabs ─────────────────────────────────────────────────────────────
+function renderPageTabs(pages) {
+  els.pageTabs.innerHTML = '';
+  pages.forEach((p, i) => {
+    const btn = document.createElement('button');
+    btn.className = 'page-tab' + (i === 0 ? ' active' : '');
+    btn.textContent = p.title || p.slug;
+    btn.onclick = () => {
+      document.querySelectorAll('.page-tab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      loadPage(p);
+    };
+    els.pageTabs.appendChild(btn);
   });
 }
 
+function loadPage(page) {
+  state.currentSlug = page.slug;
+  els.previewFrame.src = page.url;
+  els.browserUrl.textContent = page.url;
+  // Load code view
+  fetch(page.url)
+    .then(r => r.text())
+    .then(html => {
+      els.codeContent.textContent = html;
+      const lines = html.split('\n').length;
+      const kb    = (new Blob([html]).size / 1024).toFixed(1);
+      els.codeStats.textContent = `${page.title} · ${lines} lines · ${kb} KB`;
+    })
+    .catch(() => {});
+}
 
-// ── Add chat message ──────────────────────────────────────────────────────
-function addMessage(role, content) {
-  const wc = document.getElementById('welcomeCard');
+// ── Version dropdown ───────────────────────────────────────────────────────
+async function refreshVersions() {
+  if (!state.projectId) return;
+  try {
+    const res  = await fetch(`/api/projects/${state.projectId}/versions`);
+    const list = await res.json();
+    els.versionSelect.innerHTML = '<option value="">Versions</option>';
+    list.forEach(v => {
+      const opt = document.createElement('option');
+      opt.value = v.version_num;
+      const d = new Date(v.created_at * 1000);
+      opt.textContent = `v${v.version_num} — ${d.toLocaleTimeString()}${v.note ? ' · ' + v.note : ''}`;
+      els.versionSelect.appendChild(opt);
+    });
+  } catch (_) {}
+}
+
+async function restoreVersion(vNum) {
+  if (!vNum || !state.projectId) return;
+  try {
+    const res  = await fetch(`/api/projects/${state.projectId}/versions/${vNum}/restore`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    state.pages = data.pages || state.pages;
+    renderPageTabs(state.pages);
+    if (state.pages.length) loadPage(state.pages[0]);
+    showToast(`Restored version ${vNum}`, 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+// ── Refinement ─────────────────────────────────────────────────────────────
+async function submitRefinement() {
+  const instruction = els.refineInput.value.trim();
+  if (!instruction || !state.projectId) return;
+  if (state.phase === 'running') { showToast('Agent is still running', 'error'); return; }
+
+  els.refineInput.value = '';
+  addChatMsg('user', `Refine: ${esc(instruction)}`);
+  addChatMsg('assistant', `🔄 Starting refinement…`);
+  state.phase = 'running';
+  setAgentState('running', 'Refining…');
+
+  try {
+    const res  = await fetch(`/api/projects/${state.projectId}/refine`, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ instruction }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Server error');
+
+    state.runId = data.runId;
+    subscribeSSE(data.runId);
+    showPanel('trace');
+  } catch (err) {
+    _resetToIdle(false);
+    addChatMsg('assistant', `❌ ${esc(err.message)}`);
+    showToast(err.message, 'error');
+  }
+}
+
+// ── Approve & Deploy ───────────────────────────────────────────────────────
+async function approveAndDeploy() {
+  if (!state.projectId) return;
+  if (!state.approved) {
+    // First click = approve
+    try {
+      const r = await fetch(`/api/projects/${state.projectId}/approve`, { method: 'POST' });
+      if (!r.ok) throw new Error('Approval failed');
+      state.approved = true;
+      els.btnApprove.classList.add('approved');
+      els.btnApprove.textContent = 'Deploying…';
+    } catch (err) {
+      showToast(err.message, 'error'); return;
+    }
+  }
+  // Deploy
+  try {
+    const r    = await fetch(`/api/projects/${state.projectId}/deploy`, { method: 'POST' });
+    const data = await r.json();
+    if (data.ok) {
+      showToast('Deployed! ' + (data.url || ''), 'success');
+      addChatMsg('assistant', `🚀 Deployed successfully!`);
+    } else {
+      showToast(data.message || 'Deploy not configured', '');
+      addChatMsg('assistant', `ℹ️ ${esc(data.message)}`);
+    }
+    els.btnApprove.textContent = data.ok ? '✓ Deployed' : 'Approve & Deploy';
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+// ── Device toggle ──────────────────────────────────────────────────────────
+function setDevice(mode) {
+  state.deviceMode = mode;
+  els.iframeWrapper.className = `iframe-wrapper ${mode}`;
+  document.querySelectorAll('.device-btn').forEach(b =>
+    b.classList.toggle('active', b.dataset.device === mode));
+}
+
+// ── Preview helpers ────────────────────────────────────────────────────────
+function reloadPreview() {
+  if (els.previewFrame.src) els.previewFrame.src = els.previewFrame.src;
+}
+
+// ── Export ZIP ─────────────────────────────────────────────────────────────
+function exportZip() {
+  if (!state.projectId) { showToast('No project yet', 'error'); return; }
+  window.location = `/api/projects/${state.projectId}/export`;
+  showToast('Downloading ZIP…', 'success');
+}
+
+// ── Copy code ──────────────────────────────────────────────────────────────
+async function copyCode() {
+  const code = els.codeContent.textContent;
+  if (!code) { showToast('No code yet', 'error'); return; }
+  try {
+    await navigator.clipboard.writeText(code);
+    const btn = $('copyBtn');
+    const orig = btn.innerHTML;
+    btn.innerHTML = '✓ Copied';
+    showToast('Copied!', 'success');
+    setTimeout(() => { btn.innerHTML = orig; }, 2000);
+  } catch {
+    showToast('Copy failed', 'error');
+  }
+}
+
+// ── Clear trace ────────────────────────────────────────────────────────────
+function clearTrace() {
+  els.traceWindow.innerHTML = '';
+}
+
+// ── Reset to idle ──────────────────────────────────────────────────────────
+function _resetToIdle(clearAll = true) {
+  els.sendBtn.disabled        = false;
+  els.inputArea.style.display = '';
+  if (clearAll) {
+    state.phase     = 'idle';
+    state.projectId = null;
+    state.runId     = null;
+    state.pages     = [];
+    state.approved  = false;
+  } else {
+    state.phase = 'done';
+  }
+}
+
+function resetAll() {
+  if (state.evtSource) { state.evtSource.close(); state.evtSource = null; }
+  _resetToIdle(true);
+  els.chatWindow.innerHTML = buildWelcomeCard();
+  clearTrace();
+  els.questionsPanel.classList.add('hidden');
+  els.codeContent.textContent = '';
+  els.pageTabs.innerHTML = '';
+  els.versionSelect.innerHTML = '<option value="">Versions</option>';
+  els.previewFrame.src = '';
+  $('btnPreview').disabled = true;
+  $('btnCode').disabled    = true;
+  els.previewBadge.classList.add('hidden');
+  els.traceBadge.classList.add('hidden');
+  els.btnApprove.classList.remove('approved');
+  els.btnApprove.textContent = 'Approve & Deploy';
+  setAgentState('idle', 'Ready');
+  showPanel('chat');
+}
+
+// ── Trace rendering ────────────────────────────────────────────────────────
+const TRACE_ICONS = {
+  thought:    '💭', tool_call:  '🔧', observation: '👁',
+  question:   '❓', validation: '✅', fix:         '🛠',
+  version:    '💾', done:       '✓',  error:       '✕',
+  plan:       '📋', state:      '→',
+};
+const TRACE_LABELS = {
+  thought:    'Thought',    tool_call:   'Tool Call',  observation: 'Observation',
+  question:   'Question',   validation:  'Validation', fix:         'Fix',
+  version:    'Version',    done:        'Done',        error:       'Error',
+  plan:       'Plan',       state:       'State',
+};
+
+function addTraceItem(type, data) {
+  const div = document.createElement('div');
+  div.className = `trace-item ${type}`;
+
+  let bodyHtml = '';
+
+  if (type === 'thought') {
+    bodyHtml = `<div class="ti-type">${TRACE_LABELS[type]||type}</div>
+                <div class="ti-text">${esc(data.thought||'')}</div>`;
+
+  } else if (type === 'tool_call') {
+    const args = data.args || {};
+    // Summarise args — omit large HTML bodies
+    const argSummary = JSON.stringify(args, (k, v) =>
+      typeof v === 'string' && v.length > 100 ? '[…]' : v
+    );
+    bodyHtml = `<div class="ti-type">${esc(data.tool||'')}</div>
+                <div class="ti-text"><span class="trace-args">${esc(argSummary)}</span></div>`;
+
+  } else if (type === 'validation') {
+    const r      = data.report || {};
+    const passed = r.passed;
+    const score  = r.score ?? '?';
+    const cls    = passed ? '' : ' fail';
+    div.className += cls;
+    const badge  = `<span class="score-badge ${score>=80?'good':score>=50?'warn':'bad'}">${score}/100</span>`;
+    const errHtml = !passed && (r.errors||[]).length
+      ? `<ul class="trace-errors">${(r.errors||[]).slice(0,6).map(e =>
+            `<li>${esc(e.page)}: ${esc(e.message)}</li>`).join('')}</ul>`
+      : '';
+    const warnHtml = (r.warnings||[]).length
+      ? `<ul class="trace-errors trace-warnings">${(r.warnings||[]).slice(0,3).map(w =>
+            `<li>${esc(w.page)}: ${esc(w.message)}</li>`).join('')}</ul>`
+      : '';
+    bodyHtml = `<div class="ti-type">Validation ${passed?'Passed':'Failed'}${badge}</div>
+                ${errHtml}${warnHtml}`;
+
+  } else if (type === 'question') {
+    const qs = (data.questions||[]).map(q => `<li>${esc(q)}</li>`).join('');
+    bodyHtml = `<div class="ti-type">${TRACE_LABELS[type]}</div>
+                <ul class="trace-errors" style="color:var(--yellow)">${qs}</ul>`;
+
+  } else if (type === 'fix') {
+    bodyHtml = `<div class="ti-type">Fix Cycle ${data.fix_cycle}</div>
+                <div class="ti-text">${(data.errors||[]).length} error(s) to fix</div>`;
+
+  } else if (type === 'plan') {
+    const pages = (data.spec?.pages||[]).map(p => p.slug).join(', ');
+    bodyHtml = `<div class="ti-type">Plan</div>
+                <div class="ti-text">Pages: ${esc(pages)}</div>`;
+
+  } else if (type === 'done') {
+    bodyHtml = `<div class="ti-type">Done</div>
+                <div class="ti-text">${esc(data.summary||'Finished')}</div>`;
+
+  } else if (type === 'error') {
+    bodyHtml = `<div class="ti-type">Error</div>
+                <div class="ti-text" style="color:var(--red)">${esc(data.message||'Unknown error')}</div>`;
+
+  } else if (type === 'version') {
+    bodyHtml = `<div class="ti-type">Version ${data.version_num} saved</div>
+                <div class="ti-text">${esc(data.note||'')}</div>`;
+
+  } else {
+    bodyHtml = `<div class="ti-type">${esc(type)}</div>
+                <div class="ti-text">${esc(JSON.stringify(data).slice(0,120))}</div>`;
+  }
+
+  const icon = TRACE_ICONS[type] || '•';
+  div.innerHTML = `<span class="ti-icon">${icon}</span><div class="ti-body">${bodyHtml}</div>`;
+  els.traceWindow.appendChild(div);
+  els.traceWindow.scrollTop = els.traceWindow.scrollHeight;
+}
+
+// ── Chat helpers ───────────────────────────────────────────────────────────
+function addChatMsg(role, html) {
+  const wc = $('welcomeCard');
   if (wc) wc.remove();
 
   const wrap   = document.createElement('div');
@@ -145,371 +622,60 @@ function addMessage(role, content) {
   avatar.textContent = role === 'user' ? '👤' : '⚡';
 
   const bubble = document.createElement('div');
-  bubble.className = 'msg-bubble';
-  bubble.innerHTML  = content.replace(/\n/g, '<br>');
+  bubble.className  = 'msg-bubble';
+  // role=user: textContent (safe); role=assistant: controlled HTML (from our code only)
+  if (role === 'user') {
+    bubble.textContent = html;
+  } else {
+    bubble.innerHTML = html;
+  }
 
   wrap.append(avatar, bubble);
   els.chatWindow.appendChild(wrap);
   els.chatWindow.scrollTop = els.chatWindow.scrollHeight;
 }
 
-
-// ── Main send handler ─────────────────────────────────────────────────────
-async function handleSend() {
-  const text = els.promptInput.value.trim();
-  if (!text || state.phase !== 'idle') return;
-
-  state.originalPrompt = text;
-  els.promptInput.value = '';
-  els.promptInput.style.height = 'auto';
-  els.charCounter.textContent = '0 / 2000';
-  els.sendBtn.disabled = true;
-
-  addMessage('user', text);
-  els.inputArea.style.display = 'none';
-
-  setStep(2);
-  await fetchClarifyingQuestions(text);
+// ── Toast ──────────────────────────────────────────────────────────────────
+let _toastTimer;
+function showToast(msg, type = '') {
+  els.toast.textContent = msg;
+  els.toast.className   = 'toast' + (type ? ' ' + type : '');
+  void els.toast.offsetWidth;
+  els.toast.classList.add('show');
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => els.toast.classList.remove('show'), 3400);
 }
 
-
-// ── Step 1: Fetch clarifying questions ────────────────────────────────────
-async function fetchClarifyingQuestions(prompt) {
-  state.phase = 'clarifying';
-  setStatus('thinking', 'Thinking…');
-  showLoading('Analyzing your idea…', 'Generating smart questions');
-
-  try {
-    const res  = await fetch('/api/clarify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Server error');
-
-    hideLoading();
-    setStatus('idle', 'Questions ready');
-    state.questions = data.questions;
-    renderQuestions(data.questions);
-
-    addMessage('assistant',
-      '✨ Great idea! I have a few quick questions to make sure I build exactly what you need. '
-      + 'Fill out the form below — the more detail you give, the better your website will be!');
-
-  } catch (err) {
-    hideLoading();
-    state.phase = 'idle';
-    setStatus('idle', 'Ready');
-    setStep(1);
-    els.inputArea.style.display = '';
-    els.sendBtn.disabled = false;
-    addMessage('assistant', `❌ Something went wrong: ${err.message}`);
-    showToast(err.message, 'error');
-  }
-}
-
-
-// ── Render questions form ─────────────────────────────────────────────────
-function renderQuestions(questions) {
-  els.questionsList.innerHTML = '';
-
-  questions.forEach((q, i) => {
-    const item = document.createElement('div');
-    item.className = 'question-item';
-    item.innerHTML = `
-      <label for="q${i}">
-        <strong>Q${i + 1}.</strong>${escapeHTML(q)}
-      </label>
-      <textarea id="q${i}" name="q${i}" rows="2" placeholder="Your answer…"></textarea>
-    `;
-    els.questionsList.appendChild(item);
-  });
-
-  // Live counter
-  els.questionsList.querySelectorAll('textarea').forEach(ta => {
-    ta.addEventListener('input', updateQCounter);
-  });
-
-  updateQCounter();
-  els.questionsPanel.style.display = 'block';
-  els.questionsPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-}
-
-function updateQCounter() {
-  let answered = 0;
-  els.questionsList.querySelectorAll('textarea').forEach(ta => {
-    if (ta.value.trim()) answered++;
-  });
-  const total = state.questions.length;
-  els.qCounter.textContent = `${answered} / ${total} answered`;
-}
-
-
-// ── Questions submit → Step 2: Generate ───────────────────────────────────
-els.questionsForm.addEventListener('submit', async e => {
-  e.preventDefault();
-
-  const answers = state.questions.map((q, i) => {
-    const val = (document.getElementById(`q${i}`)?.value || '').trim();
-    return `Q${i + 1}: ${q}\nA: ${val || '(no answer)'}`;
-  }).join('\n\n');
-
-  els.questionsPanel.style.display = 'none';
-
-  const summary = state.questions.map((q, i) => {
-    const val = (document.getElementById(`q${i}`)?.value || '').trim();
-    return `<b>${escapeHTML(q)}</b>\n→ ${escapeHTML(val || '(skipped)')}`;
-  }).join('\n\n');
-
-  addMessage('user', summary);
-  setStep(3);
-  await generateWebsite(answers);
-});
-
-
-// ── Step 2: Generate website ──────────────────────────────────────────────
-async function generateWebsite(answers) {
-  state.phase = 'generating';
-  setStatus('generating', 'Building…');
-
-  const messages = [
-    'Crafting your website…',
-    'Designing the layout…',
-    'Writing semantic HTML…',
-    'Styling with CSS…',
-    'Adding JavaScript…',
-    'Polishing the design…',
-    'Almost there…',
-  ];
-  let msgIdx = 0;
-  showLoading(messages[0], 'This usually takes 20–40 seconds');
-
-  const ticker = setInterval(() => {
-    msgIdx = (msgIdx + 1) % messages.length;
-    els.loadingText.textContent = messages[msgIdx];
-  }, 4000);
-
-  try {
-    const res  = await fetch('/api/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: state.originalPrompt, answers }),
-    });
-
-    clearInterval(ticker);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Server error');
-
-    // Complete the progress bar
-    els.loadingBar.style.animation = 'none';
-    els.loadingBar.style.width = '100%';
-
-    setTimeout(() => {
-      hideLoading();
-      state.generatedHTML = data.html;
-      state.phase = 'done';
-
-      setStatus('done', 'Done!');
-
-      addMessage('assistant',
-        '🎉 Your website is ready! Switch to the <strong>Preview</strong> tab to see it live, '
-        + 'or check the <strong>Code</strong> tab to view the HTML. You can download it anytime.');
-
-      renderPreview(data.html);
-      renderCode(data.html);
-
-      $('btnPreview').disabled = false;
-      $('btnCode').disabled    = false;
-      els.previewBadge.classList.remove('hidden');
-
-      previewLabel.textContent = state.originalPrompt.slice(0, 56)
-        + (state.originalPrompt.length > 56 ? '…' : '');
-
-      const lines = data.html.split('\n').length;
-      const kb    = (new Blob([data.html]).size / 1024).toFixed(1);
-      els.codeStats.textContent = `${lines.toLocaleString()} lines · ${kb} KB`;
-
-      showPanel('preview');
-      showToast('Website generated! 🎉', 'success');
-    }, 400);
-
-  } catch (err) {
-    clearInterval(ticker);
-    hideLoading();
-    state.phase = 'idle';
-    setStatus('idle', 'Ready');
-    setStep(1);
-    els.inputArea.style.display = '';
-    els.sendBtn.disabled = false;
-    addMessage('assistant', `❌ Generation failed: ${err.message}`);
-    showToast(err.message, 'error');
-  }
-}
-
-
-// ── Render preview ────────────────────────────────────────────────────────
-function renderPreview(html) {
-  const blob = new Blob([html], { type: 'text/html' });
-  els.previewFrame.src = URL.createObjectURL(blob);
-  // Apply current device mode
-  els.iframeWrapper.className = 'iframe-wrapper ' + state.deviceMode;
-  if (state.deviceMode === 'desktop') {
-    els.previewFrame.style.width  = '100%';
-    els.previewFrame.style.height = '100%';
-  }
-}
-
-function reloadPreview() {
-  if (!state.generatedHTML) return;
-  renderPreview(state.generatedHTML);
-}
-
-
-// ── Render code view ──────────────────────────────────────────────────────
-function renderCode(html) {
-  els.codeContent.textContent = html;
-}
-
-
-// ── Download ──────────────────────────────────────────────────────────────
-function downloadWebsite() {
-  if (!state.generatedHTML) { showToast('No website generated yet', 'error'); return; }
-  const blob = new Blob([state.generatedHTML], { type: 'text/html' });
-  const a = Object.assign(document.createElement('a'), {
-    href: URL.createObjectURL(blob),
-    download: slugify(state.originalPrompt || 'website') + '.html',
-  });
-  a.click();
-  showToast('Downloaded!', 'success');
-}
-
-
-// ── Fullscreen ────────────────────────────────────────────────────────────
-function openFullscreen() {
-  if (!state.generatedHTML) return;
-  const win = window.open('', '_blank');
-  win.document.write(state.generatedHTML);
-  win.document.close();
-}
-
-
-// ── Copy code ─────────────────────────────────────────────────────────────
-async function copyCode() {
-  if (!state.generatedHTML) { showToast('No code yet', 'error'); return; }
-  try {
-    await navigator.clipboard.writeText(state.generatedHTML);
-    const btn = $('copyBtn');
-    const original = btn.innerHTML;
-    btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg> Copied!`;
-    showToast('Copied to clipboard!', 'success');
-    setTimeout(() => { btn.innerHTML = original; }, 2000);
-  } catch {
-    showToast('Copy failed — select the code manually', 'error');
-  }
-}
-
-
-// ── Reset ─────────────────────────────────────────────────────────────────
-function resetAll() {
-  state.phase         = 'idle';
-  state.originalPrompt = '';
-  state.questions     = [];
-  state.generatedHTML = '';
-
-  els.chatWindow.innerHTML = buildWelcomeCard();
-
-  els.questionsPanel.style.display = 'none';
-  els.questionsList.innerHTML      = '';
-  els.inputArea.style.display      = '';
-  els.promptInput.value            = '';
-  els.promptInput.style.height     = 'auto';
-  els.charCounter.textContent      = '0 / 2000';
-  els.sendBtn.disabled             = false;
-  els.qCounter.textContent         = '0 / 6 answered';
-
-  $('btnPreview').disabled = true;
-  $('btnCode').disabled    = true;
-  els.previewBadge.classList.add('hidden');
-  els.previewFrame.src     = '';
-  els.codeContent.textContent = '';
-
-  setStatus('idle', 'Ready');
-  setStep(1);
-  showPanel('chat');
-}
-
+// ── Welcome card ───────────────────────────────────────────────────────────
 function buildWelcomeCard() {
-  return `
-  <div class="welcome-card" id="welcomeCard">
+  return `<div class="welcome-card" id="welcomeCard">
     <div class="welcome-glow"></div>
     <div class="welcome-icon">
-      <svg width="40" height="40" viewBox="0 0 24 24" fill="none">
+      <svg width="38" height="38" viewBox="0 0 24 24" fill="none">
         <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" fill="url(#wlg2)"/>
-        <defs>
-          <linearGradient id="wlg2" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stop-color="#a78bfa"/>
-            <stop offset="100%" stop-color="#38bdf8"/>
-          </linearGradient>
-        </defs>
+        <defs><linearGradient id="wlg2" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#a78bfa"/><stop offset="100%" stop-color="#38bdf8"/>
+        </linearGradient></defs>
       </svg>
     </div>
     <h2>What website do you want to build?</h2>
-    <p>Describe your idea and AI will handle the rest — from layout to code.</p>
+    <p>Describe your idea — the AI agent plans, builds, validates and fixes it automatically.</p>
     <div class="example-chips">
-      <button class="chip" onclick="fillPrompt('A portfolio website for a graphic designer')"><span class="chip-icon">🎨</span> Portfolio</button>
-      <button class="chip" onclick="fillPrompt('A landing page for a fitness app')"><span class="chip-icon">💪</span> Fitness app</button>
-      <button class="chip" onclick="fillPrompt('A restaurant website with menu and reservations')"><span class="chip-icon">🍽️</span> Restaurant</button>
-      <button class="chip" onclick="fillPrompt('A SaaS product homepage for a project management tool')"><span class="chip-icon">🚀</span> SaaS homepage</button>
-      <button class="chip" onclick="fillPrompt('An e-commerce store for handmade jewelry')"><span class="chip-icon">💎</span> E-commerce</button>
-      <button class="chip" onclick="fillPrompt('A personal blog for a travel writer')"><span class="chip-icon">✈️</span> Travel blog</button>
+      <button class="chip" onclick="fillPrompt('A modern website for a real estate agency with property listings, an about page and a contact form')"><span>🏠</span> Real Estate</button>
+      <button class="chip" onclick="fillPrompt('A portfolio website for a graphic designer with work showcase and contact')"><span>🎨</span> Portfolio</button>
+      <button class="chip" onclick="fillPrompt('A restaurant website with menu, reservations and location')"><span>🍽️</span> Restaurant</button>
+      <button class="chip" onclick="fillPrompt('A SaaS landing page for a project management tool with pricing')"><span>🚀</span> SaaS</button>
+      <button class="chip" onclick="fillPrompt('An e-commerce store for handmade jewelry with product gallery')"><span>💎</span> E-commerce</button>
+      <button class="chip" onclick="fillPrompt('A personal blog for a travel writer with destinations and stories')"><span>✈️</span> Travel Blog</button>
     </div>
   </div>`;
 }
 
-
-// ── Loading helpers ───────────────────────────────────────────────────────
-function showLoading(text, sub = '') {
-  els.loadingText.textContent = text;
-  els.loadingSub.textContent  = sub;
-  // Reset and restart progress bar
-  els.loadingBar.style.animation = 'none';
-  els.loadingBar.style.width = '0%';
-  void els.loadingBar.offsetWidth; // reflow
-  els.loadingBar.style.animation = '';
-  els.loadingOverlay.style.display = 'flex';
-}
-function hideLoading() {
-  els.loadingOverlay.style.display = 'none';
+// ── Slugify ────────────────────────────────────────────────────────────────
+function slugify(s) {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g,'').slice(0,40)||'website';
 }
 
-
-// ── Toast ─────────────────────────────────────────────────────────────────
-let toastTimer;
-function showToast(message, type = '') {
-  els.toast.textContent = message;
-  els.toast.className   = 'toast' + (type ? ' ' + type : '');
-  void els.toast.offsetWidth;
-  els.toast.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => els.toast.classList.remove('show'), 3400);
-}
-
-
-// ── Utilities ─────────────────────────────────────────────────────────────
-function escapeHTML(str) {
-  return String(str)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
-function slugify(str) {
-  return str.toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 40) || 'website';
-}
-
-// ── Init ──────────────────────────────────────────────────────────────────
+// ── Init ───────────────────────────────────────────────────────────────────
 setDevice('desktop');
-setStep(1);
+setAgentState('idle', 'Ready');
