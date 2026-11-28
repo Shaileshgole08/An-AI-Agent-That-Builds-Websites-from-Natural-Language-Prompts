@@ -82,6 +82,17 @@ def create_project():
     if not prompt:
         return _json_err("prompt is required")
 
+    # ── GUARDRAIL: moderate before creating anything ──────────────
+    from agent import guardrails
+    ok, reason = guardrails.moderate(prompt)
+    if not ok:
+        return _json_err(reason, 400)
+
+    safe, inj_reason = guardrails.check_injection(prompt)
+    if not safe:
+        return _json_err(inj_reason, 400)
+    # ──────────────────────────────────────────────────────────────
+
     project_id = memory.create_project(prompt)
     run_id     = ctrl.start_run(project_id, prompt, API_KEY)
 
