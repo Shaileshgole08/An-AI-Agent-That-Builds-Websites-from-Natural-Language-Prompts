@@ -2,7 +2,8 @@
 .env
 .env.*
 
-# Python cache
+sites/
+*.db
 __pycache__/
 *.pyc
 *.pyo
