@@ -19,7 +19,7 @@ load_dotenv()
 app = Flask(__name__)
 CORS(app)
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
 
 # ---------------------------------------------------------------------------
@@ -39,8 +39,11 @@ def clarify():
     if not prompt:
         return jsonify({"error": "prompt is required"}), 400
 
+    if not OPENROUTER_API_KEY:
+        return jsonify({"error": "OPENROUTER_API_KEY is not set in .env"}), 500
+
     try:
-        questions = run_clarify(prompt, GEMINI_API_KEY)
+        questions = run_clarify(prompt, OPENROUTER_API_KEY)
         return jsonify({"questions": questions})
     except Exception as exc:
         app.logger.error("Clarify error: %s", exc)
@@ -58,8 +61,11 @@ def generate():
     if not answers:
         return jsonify({"error": "answers are required"}), 400
 
+    if not OPENROUTER_API_KEY:
+        return jsonify({"error": "OPENROUTER_API_KEY is not set in .env"}), 500
+
     try:
-        html = run_generate(prompt, answers, GEMINI_API_KEY)
+        html = run_generate(prompt, answers, OPENROUTER_API_KEY)
         return jsonify({"html": html})
     except Exception as exc:
         app.logger.error("Generate error: %s", exc)

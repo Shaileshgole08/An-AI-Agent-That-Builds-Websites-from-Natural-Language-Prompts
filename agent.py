@@ -1,69 +1,79 @@
 """
-Website Generator Agent — calls Gemini API directly via httpx.
+Website Generator Agent — calls OpenRouter API (OpenAI-compatible).
 
 Flow:
-1. run_clarify(prompt)  → returns list of 6 clarifying questions
-2. run_generate(prompt, answers) → returns full self-contained HTML
+1. run_clarify(prompt, api_key)  → returns list of 6 clarifying questions
+2. run_generate(prompt, answers, api_key) → returns full self-contained HTML
 """
 
 import json
 import re
+import time
 import httpx
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 
-GEMINI_MODEL = "gemini-3.1-flash-lite"
-GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-REQUEST_TIMEOUT = 90  # seconds
-
+OPENROUTER_MODEL   = "nvidia/nemotron-ultra-253b-v1:free"
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+REQUEST_TIMEOUT    = 120  # seconds
 
 # ---------------------------------------------------------------------------
 # Core API call
 # ---------------------------------------------------------------------------
 
-def _call_gemini(api_key: str, system: str, user: str, max_tokens: int = 2048) -> str:
-    """Call Gemini generateContent and return the text response. Retries on 503."""
-    url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent?key={api_key}"
+def _call_openrouter(api_key: str, system: str, user: str, max_tokens: int = 2048) -> str:
+    """Call OpenRouter chat completions and return the text response."""
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "http://localhost:5000",
+        "X-Title": "WebCraft AI",
+    }
     payload = {
-        "contents": [
-            {"role": "user", "parts": [{"text": user}]}
+        "model": OPENROUTER_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user",   "content": user},
         ],
-        "systemInstruction": {
-            "parts": [{"text": system}]
-        },
-        "generationConfig": {
-            "maxOutputTokens": max_tokens,
-            "temperature": 0.7,
-        }
+        "max_tokens": max_tokens,
+        "temperature": 0.7,
     }
 
     max_retries = 4
-    delay = 3  # seconds between retries
-
     for attempt in range(max_retries):
-        response = httpx.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+        response = httpx.post(
+            OPENROUTER_API_URL,
+            headers=headers,
+            json=payload,
+            timeout=REQUEST_TIMEOUT,
+        )
 
         if response.status_code == 200:
             data = response.json()
             try:
-                return data["candidates"][0]["content"]["parts"][0]["text"]
+                return data["choices"][0]["message"]["content"]
             except (KeyError, IndexError) as e:
-                raise RuntimeError(f"Unexpected Gemini response shape: {data}") from e
+                raise RuntimeError(f"Unexpected OpenRouter response shape: {data}") from e
 
-        if response.status_code == 503:
+        # Rate limit or server overload — back off and retry
+        if response.status_code in (429, 503, 502):
             if attempt < max_retries - 1:
-                import time
-                time.sleep(delay * (attempt + 1))
+                time.sleep(3 * (attempt + 1))
                 continue
 
-        err = response.json().get("error", {})
+        try:
+            err = response.json().get("error", {})
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+        except Exception:
+            msg = response.text
+
         raise RuntimeError(
-            f"Gemini API error {response.status_code}: {err.get('message', response.text)}"
+            f"OpenRouter API error {response.status_code}: {msg}"
         )
 
-    raise RuntimeError("Gemini API returned 503 after all retries — model is overloaded. Please try again.")
+    raise RuntimeError("OpenRouter API unavailable after all retries — please try again shortly.")
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +119,8 @@ STRICT RULES:
 9. All sections must have real, meaningful content (not "Lorem ipsum") based on the user's answers.
 10. The very first character of your response MUST be < (the opening of <!DOCTYPE html>).
 11. Navigation links must smoothly scroll to their sections.
-12. Add a working mobile hamburger menu."""
+12. Add a working mobile hamburger menu.
+13. Use a cohesive color palette that matches the user's requested style/industry."""
 
 
 # ---------------------------------------------------------------------------
@@ -118,15 +129,15 @@ STRICT RULES:
 
 def run_clarify(prompt: str, api_key: str) -> list[str]:
     """Step 1: return 6 clarifying questions for the given website prompt."""
-    raw = _call_gemini(
+    raw = _call_openrouter(
         api_key=api_key,
         system=CLARIFY_SYSTEM,
         user=f"Website idea: {prompt}",
-        max_tokens=512,
+        max_tokens=600,
     )
 
-    # Strip markdown fences if the model added them anyway
     raw = raw.strip()
+    # Strip markdown fences if the model added them
     raw = re.sub(r"^```[a-z]*\n?", "", raw, flags=re.IGNORECASE)
     raw = re.sub(r"\n?```$", "", raw)
 
@@ -138,10 +149,14 @@ def run_clarify(prompt: str, api_key: str) -> list[str]:
     except json.JSONDecodeError:
         pass
 
-    # Fallback: extract any lines containing "?"
-    questions = [line.strip().lstrip("-•*0123456789. ") for line in raw.split("\n") if "?" in line]
+    # Fallback: extract lines containing "?"
+    questions = [
+        line.strip().lstrip("-•*0123456789. ")
+        for line in raw.split("\n")
+        if "?" in line
+    ]
     if questions:
-        return questions
+        return questions[:6]
 
     raise RuntimeError("Could not parse clarifying questions from model response.")
 
@@ -151,14 +166,16 @@ def run_generate(prompt: str, answers: str, api_key: str) -> str:
     user_msg = (
         f"Website description: {prompt}\n\n"
         f"User's answers to clarifying questions:\n{answers}\n\n"
-        "Generate the complete website HTML now. Remember: output ONLY raw HTML starting with <!DOCTYPE html>."
+        "Generate the complete website HTML now. "
+        "Remember: output ONLY raw HTML starting with <!DOCTYPE html>. "
+        "No markdown, no explanation — just the HTML."
     )
 
-    html = _call_gemini(
+    html = _call_openrouter(
         api_key=api_key,
         system=GENERATE_SYSTEM,
         user=user_msg,
-        max_tokens=8192,
+        max_tokens=12000,
     )
 
     html = html.strip()
