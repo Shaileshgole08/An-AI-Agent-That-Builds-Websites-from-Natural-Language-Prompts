@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebCraft AI — Autonomous Website Builder Agent</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet" />
+</head>
+<body>
+
+  <!-- ───────────────────────── SIDEBAR ───────────────────────── -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <div class="logo">
+        <span class="logo-icon">⚡</span>
+        <span class="logo-text">WebCraft <span class="logo-ai">Agent</span></span>
+      </div>
+      <button class="sidebar-toggle" id="sidebarToggle" title="Toggle sidebar">&#8249;</button>
+    </div>
+
+    <nav class="sidebar-nav">
+      <button class="nav-btn active" id="btnChat" onclick="showPanel('chat')">
+        <span class="nav-icon">💬</span>
+        <span class="nav-label">Agent Chat</span>
+      </button>
+      <button class="nav-btn" id="btnPreview" onclick="showPanel('preview')" disabled>
+        <span class="nav-icon">🌐</span>
+        <span class="nav-label">Preview</span>
+        <span class="nav-badge" id="versionBadge" style="display:none;">v1</span>
+      </button>
+      <button class="nav-btn" id="btnCode" onclick="showPanel('code')" disabled>
+        <span class="nav-icon">📄</span>
+        <span class="nav-label">Code</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-status" id="sidebarStatus">
+      <div class="status-row">
+        <span class="status-dot" id="statusDot"></span>
+        <span class="status-text" id="statusText">Agent Ready</span>
+      </div>
+      <div class="score-pill" id="scorePill" style="display:none;">
+        Audit: <strong id="scoreValue">100</strong>/100
+      </div>
+    </div>
+
+    <div class="sidebar-footer">
+      <button class="new-btn" onclick="resetAll()">
+        <span>＋</span><span>New Website</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ───────────────────────── MAIN ───────────────────────── -->
+  <main class="main" id="main">
+
+    <!-- CHAT PANEL -->
+    <section class="panel" id="panelChat">
+
+      <div class="panel-header">
+        <div class="header-row">
+          <div>
+            <h1 class="panel-title">Autonomous Website Builder Agent</h1>
+            <p class="panel-subtitle">Describe any website in natural language — the agent plans, writes, validates, and iterates with you.</p>
+          </div>
+          <span class="agent-pill">ReAct Tool Agent</span>
+        </div>
+      </div>
+
+      <div class="chat-window" id="chatWindow">
+        <div class="welcome-card" id="welcomeCard">
+          <div class="welcome-icon">🤖</div>
+          <h2>What website should I build for you?</h2>
+          <p>Describe your idea in plain English — I'll ask a few smart questions to personalize the design, then autonomously architect, build, and audit a full responsive website.</p>
+          <div class="example-chips">
+            <button class="chip" onclick="fillPrompt('Build a modern e-commerce website with featured products, category filters, and an interactive shopping cart')">E-commerce store</button>
+            <button class="chip" onclick="fillPrompt('Build a dark editorial portfolio website for Maya Lin, a UI/UX & motion designer, with Hero, Selected Works gallery, Skills, and Contact form.')">Designer portfolio</button>
+            <button class="chip" onclick="fillPrompt('Create a modern SaaS landing page for PulseFlow, an AI workflow automation tool, with hero, feature grid, interactive monthly/annual pricing tiers, FAQ accordion, and CTA.')">SaaS landing + pricing</button>
+            <button class="chip" onclick="fillPrompt('Build a warm artisan bakery & cafe website called Hearth & Crumb with story, interactive menu category tabs, daily specials, and table reservation form.')">Artisan bakery site</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Optional inline clarifying questions card -->
+      <div class="questions-panel" id="questionsPanel" style="display:none;">
+        <div class="questions-header">
+          <span class="q-icon">🤔</span>
+          <div>
+            <h3>Quick Clarifying Questions</h3>
+            <p id="questionsReason">Answer below so I can tailor the design, or skip to build right away.</p>
+          </div>
+        </div>
+        <form id="questionsForm">
+          <div id="questionsList"></div>
+          <div class="questions-actions">
+            <button type="submit" class="btn-primary" id="btnSubmitAnswers">
+              <span class="btn-text">Submit &amp; Build Website</span>
+              <span class="btn-icon">✨</span>
+            </button>
+            <button type="button" class="btn-secondary" id="btnSkipQuestions" onclick="skipClarifyingQuestions()">
+              Skip &amp; Build Now →
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Quick follow-up chips (shown after v1 exists) -->
+      <div class="followup-bar" id="followupBar" style="display:none;">
+        <span class="followup-label">Iterate:</span>
+        <button class="chip chip-sm" onclick="sendQuickPrompt('Add a testimonials section with 3 client quotes')">+ Testimonials</button>
+        <button class="chip chip-sm" onclick="sendQuickPrompt('Add a dark/light theme toggle button in the navbar')">+ Theme toggle</button>
+        <button class="chip chip-sm" onclick="sendQuickPrompt('Add an interactive FAQ accordion section')">+ FAQ accordion</button>
+        <button class="chip chip-sm" onclick="sendQuickPrompt('Make the color palette warmer and more vibrant')">🎨 Restyle colors</button>
+      </div>
+
+      <!-- Always-available prompt input -->
+      <div class="input-area" id="inputArea">
+        <div class="input-wrapper">
+          <textarea
+            id="promptInput"
+            class="prompt-input"
+            placeholder="Describe the website you want to build…"
+            rows="1"
+            maxlength="4000"
+          ></textarea>
+          <button class="send-btn" id="sendBtn" onclick="handleSend()" title="Send prompt">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>
+            </svg>
+          </button>
+        </div>
+        <p class="input-hint">Press <kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for new line</p>
+      </div>
+    </section>
+
+    <!-- PREVIEW PANEL -->
+    <section class="panel hidden" id="panelPreview">
+      <div class="panel-header preview-header">
+        <div>
+          <h2 class="panel-title">Live Preview</h2>
+          <p class="panel-subtitle" id="previewLabel">Your generated website</p>
+        </div>
+        <div class="preview-actions">
+          <div class="viewport-group" role="group" aria-label="Viewport size">
+            <button class="vp-btn active" data-vp="desktop" onclick="setViewport('desktop', this)" title="Desktop">🖥️ Desktop</button>
+            <button class="vp-btn" data-vp="tablet" onclick="setViewport('tablet', this)" title="Tablet (768px)">📱 Tablet</button>
+            <button class="vp-btn" data-vp="mobile" onclick="setViewport('mobile', this)" title="Mobile (375px)">📲 Mobile</button>
+          </div>
+          <select id="versionSelect" class="version-select" onchange="restoreSelectedVersion(this.value)" title="Select version"></select>
+          <button class="btn-secondary" onclick="showPanel('code')">📄 Code</button>
+          <button class="btn-secondary" onclick="downloadWebsite()">⬇ Download</button>
+          <button class="btn-secondary" onclick="openFullscreen()">↗ Open Tab</button>
+        </div>
+      </div>
+      <div class="iframe-stage">
+        <div class="iframe-wrapper vp-desktop" id="iframeWrapper">
+          <div class="browser-bar">
+            <div class="browser-dots">
+              <span></span><span></span><span></span>
+            </div>
+            <div class="browser-url" id="browserUrl">preview.webcraft.ai</div>
+          </div>
+          <iframe
+            id="previewFrame"
+            scrolling="yes"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups"
+            title="Website Preview"
+          ></iframe>
+        </div>
+      </div>
+      <div class="preview-refine-bar">
+        <input
+          type="text"
+          id="previewRefineInput"
+          class="preview-refine-input"
+          placeholder="Ask the agent to modify this website (e.g. 'Add 3 more products', 'Switch to emerald theme')…"
+          onkeydown="if (event.key === 'Enter') { event.preventDefault(); handlePreviewRefine(); }"
+        />
+        <button class="btn-secondary" id="previewRefineBtn" onclick="handlePreviewRefine()">✨ Update Website</button>
+      </div>
+    </section>
+
+    <!-- CODE PANEL -->
+    <section class="panel hidden" id="panelCode">
+      <div class="panel-header preview-header">
+        <div>
+          <h2 class="panel-title">Source Code</h2>
+          <p class="panel-subtitle" id="codeStats">Self-contained HTML5 / CSS3 / JS</p>
+        </div>
+        <div class="preview-actions">
+          <button class="btn-secondary" id="btnWrapLines" onclick="toggleCodeWrap()">↩ Wrap Lines</button>
+          <button class="btn-secondary" onclick="showPanel('preview')">🌐 Preview</button>
+          <button class="btn-secondary" onclick="copyCode()">📋 Copy</button>
+          <button class="btn-secondary" onclick="downloadWebsite()">⬇ Download</button>
+        </div>
+      </div>
+      <div class="code-wrapper" id="codeWrapper">
+        <pre id="codeBlock"><code id="codeContent"></code></pre>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Toast notification -->
+  <div class="toast" id="toast"></div>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
