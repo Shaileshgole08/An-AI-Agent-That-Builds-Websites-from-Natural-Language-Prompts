@@ -1,6 +1,8 @@
 # Secrets — never commit
 .env
-.env.*
+
+# Allow the example file
+!.env.example
 
 # Python cache
 __pycache__/
